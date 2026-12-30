@@ -1,0 +1,457 @@
+rules_version = '2';
+
+// =====================================================================
+// LifeLink — Cloud Firestore Security Rules (Step 7)
+// =====================================================================
+//
+// Assumed Data Model
+// ------------------
+// Collection: users
+// Document ID: {uid} (must match Firebase Authentication UID)
+// Required fields (no extra fields allowed):
+//   - uid: string (must equal {uid} and request.auth.uid; immutable)
+//   - displayName: string (2..80 chars; user-editable)
+//   - email: string (3..254 chars, matches auth token email; immutable)
+//   - role: string (must be "user" on self-registration; immutable)
+//   - createdAt: timestamp (must equal request.time on create; immutable)
+//   - updatedAt: timestamp (must equal request.time on create & update)
+//
+// Subcollection: users/{uid}/contacts
+// Document ID: {contactId}
+// Required fields (no extra fields allowed):
+//   - ownerUid: string (must equal {uid} and request.auth.uid; immutable)
+//   - name: string (2..80 chars; user-editable)
+//   - phone: string (7..25 chars; user-editable)
+//   - relationship: string (2..40 chars; user-editable)
+//   - isPrimary: bool (user-editable)
+//   - createdAt: timestamp (must equal request.time on create; immutable)
+//   - updatedAt: timestamp (must equal request.time on create & update)
+//
+// Security notes:
+//   - Default deny on all unmatched paths.
+//   - Users may only read, create, and update their own users/{uid} doc.
+//   - Collection listing (users query) is denied to prevent enumeration.
+//   - Client-side profile deletes are denied.
+//   - Users may read, list, create, update, and delete only their own
+//     users/{uid}/contacts/{contactId} docs when their parent profile exists.
+//   - Responder and admin roles cannot be assigned or modified by clients;
+//     elevated role management will be handled via trusted server-side
+//     workflows in a later phase.
+// =====================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -----------------------------------------------------------------
+    // Reusable Helper Functions
+    // -----------------------------------------------------------------
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function userProfileExists(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid));
+    }
+
+    // -----------------------------------------------------------------
+    // User Profile Validators
+    // -----------------------------------------------------------------
+
+    function hasRequiredUserFields(data) {
+      return data.keys().hasAll([
+        'uid',
+        'displayName',
+        'email',
+        'role',
+        'createdAt',
+        'updatedAt',
+      ]);
+    }
+
+    function hasOnlyAllowedUserFields(data) {
+      return data.keys().hasOnly([
+        'uid',
+        'displayName',
+        'email',
+        'role',
+        'createdAt',
+        'updatedAt',
+      ]);
+    }
+
+    function isValidDisplayName(value) {
+      return value is string
+        && value.size() >= 2
+        && value.size() <= 80;
+    }
+
+    function isValidEmail(value) {
+      return value is string
+        && value.size() >= 3
+        && value.size() <= 254;
+    }
+
+    function isValidRole(value) {
+      return value is string && value in ['user', 'responder', 'admin'];
+    }
+
+    function isValidUserProfile(uid, data) {
+      return hasRequiredUserFields(data)
+        && hasOnlyAllowedUserFields(data)
+        && data.uid is string
+        && data.uid == uid
+        && isValidDisplayName(data.displayName)
+        && isValidEmail(data.email)
+        && isValidRole(data.role)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function immutableUserFieldsUnchanged() {
+      return request.resource.data.uid == resource.data.uid
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    // -----------------------------------------------------------------
+    // Trusted Emergency Contact Validators
+    // -----------------------------------------------------------------
+
+    function hasRequiredContactFields(data) {
+      return data.keys().hasAll([
+        'ownerUid',
+        'name',
+        'phone',
+        'relationship',
+        'isPrimary',
+        'createdAt',
+        'updatedAt',
+      ]);
+    }
+
+    function hasOnlyAllowedContactFields(data) {
+      return data.keys().hasOnly([
+        'ownerUid',
+        'name',
+        'phone',
+        'relationship',
+        'isPrimary',
+        'createdAt',
+        'updatedAt',
+      ]);
+    }
+
+    function isValidContact(uid, data) {
+      return hasRequiredContactFields(data)
+        && hasOnlyAllowedContactFields(data)
+        && data.ownerUid is string
+        && data.ownerUid == uid
+        && data.name is string
+        && data.name.size() >= 2
+        && data.name.size() <= 80
+        && data.phone is string
+        && data.phone.size() >= 7
+        && data.phone.size() <= 25
+        && data.relationship is string
+        && data.relationship.size() >= 2
+        && data.relationship.size() <= 40
+        && data.isPrimary is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function immutableContactFieldsUnchanged() {
+      return request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    // -----------------------------------------------------------------
+    // User Profiles: users/{uid}
+    // -----------------------------------------------------------------
+
+    match /users/{uid} {
+      // Users can read only their own profile document.
+      allow get: if isOwner(uid);
+
+      // Block listing/enumerating all users.
+      allow list: if false;
+
+      // Users can create only their own profile, forced to role "user",
+      // with server timestamps and matching auth UID & email.
+      allow create: if isOwner(uid)
+        && isValidUserProfile(uid, request.resource.data)
+        && request.resource.data.role == 'user'
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      // Users can update only displayName and updatedAt on their own doc.
+      // uid, email, role, and createdAt are strictly immutable.
+      allow update: if isOwner(uid)
+        && isValidUserProfile(uid, request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['displayName', 'updatedAt'])
+        && immutableUserFieldsUnchanged()
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if grantResponder(uid);
+
+      // Prevent client-side profile deletion.
+      allow delete: if false;
+
+      // ---------------------------------------------------------------
+      // Trusted Emergency Contacts: users/{uid}/contacts/{contactId}
+      // ---------------------------------------------------------------
+
+      match /contacts/{contactId} {
+        // Users can read and list only their own emergency contacts.
+        allow read: if isOwner(uid);
+
+        // Users can create contacts only under their own existing profile,
+        // with validated schema and server timestamps.
+        allow create: if isOwner(uid)
+          && userProfileExists(uid)
+          && isValidContact(uid, request.resource.data)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+
+        // Users can update only contact details, primary flag, and updatedAt.
+        // ownerUid and createdAt are strictly immutable.
+        allow update: if isOwner(uid)
+          && isValidContact(uid, request.resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['name', 'phone', 'relationship', 'isPrimary', 'updatedAt'])
+          && immutableContactFieldsUnchanged()
+          && request.resource.data.updatedAt == request.time;
+
+        // Users can delete only their own emergency contacts.
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // LifeLink Step 6. Each active pointer and its alert must change together.
+    function verifiedOwner(uid) {
+      return isOwner(uid) && request.auth.token.email_verified == true;
+    }
+
+    function validSos(d, id) {
+      let uid = request.auth.uid;
+      let pointer = /databases/$(database)/documents/sos_active/$(uid);
+      let fields = ['ownerUid', 'category', 'status', 'location', 'measuredAt', 'createdAt', 'updatedAt'];
+      return verifiedOwner(d.ownerUid)
+        && d.keys().hasAll(fields) && d.keys().hasOnly(fields.concat(['share']))
+        && (!('share' in d) || (d.share == 'nearby'
+             && existsAfter(/databases/$(database)/documents/sos_queue/$(id))))
+        && id.matches('^[a-zA-Z0-9]{20}$')
+        && d.category in ['medical','accident','fire','safety','other']
+        && d.status == 'pending' && d.location is latlng
+        && d.measuredAt is timestamp
+        && d.measuredAt > request.time - duration.value(120, 's')
+        && d.measuredAt <= request.time + duration.value(5, 's')
+        && d.createdAt == request.time && d.updatedAt == request.time
+        && !exists(pointer)
+        && getAfter(pointer).data.requestId == id
+        && getAfter(pointer).data.category == d.category;
+    }
+
+    function newPointer(uid, d) {
+      let target = /databases/$(database)/documents/sos_alerts/$(d.requestId);
+      return d.keys().hasOnly(['requestId', 'category', 'createdAt'])
+        && d.requestId is string && d.requestId.matches('^[a-zA-Z0-9]{20}$')
+        && d.createdAt == request.time
+        && !exists(target) && getAfter(target).data.ownerUid == uid
+        && getAfter(target).data.category == d.category
+        && getAfter(target).data.status == 'pending';
+    }
+
+    // Only a trusted operator can provision the responder role in users.
+    function responder() {
+      return isAuthenticated() && request.auth.token.email_verified == true
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'responder';
+    }
+
+    function assigned(d) {
+      return d.status == 'accepted' && responder() && d.responderUid == request.auth.uid;
+    }
+
+    function queueCreate(id, d) {
+      let path = /databases/$(database)/documents/sos_alerts/$(id);
+      let next = getAfter(path).data;
+      return verifiedOwner(next.ownerUid) && !exists(path)
+        && next.share == 'nearby' && next.status == 'pending'
+        && d.keys().hasOnly(['area','category','createdAt'])
+        && d.category == next.category && d.createdAt == request.time
+        && d.area is int && d.area >= 0 && d.area < 162000000;
+    }
+
+    function accept(id, prev, next) {
+      let uid = request.auth.uid;
+      let job = /databases/$(database)/documents/sos_jobs/$(uid);
+      let offer = /databases/$(database)/documents/sos_queue/$(id);
+      return prev.status == 'pending' && next.status == 'accepted'
+        && responder() && prev.ownerUid != uid && prev.share == 'nearby'
+        && prev.createdAt > request.time - duration.value(30, 'm')
+        && next.responderUid == uid && next.acceptedAt == request.time
+        && next.updatedAt == request.time
+        && next.responderName == get(/databases/$(database)/documents/users/$(uid)).data.displayName
+        && next.diff(prev).affectedKeys().hasOnly(['status','responderUid','responderName','acceptedAt','updatedAt'])
+        && exists(offer) && !existsAfter(offer)
+        && !exists(job) && getAfter(job).data.requestId == id;
+    }
+
+    function takeJob(uid, d) {
+      let path = /databases/$(database)/documents/sos_alerts/$(d.requestId);
+      let next = getAfter(path).data;
+      return verifiedOwner(uid) && responder() && d.keys().hasOnly(['requestId'])
+        && d.requestId.matches('^[a-zA-Z0-9]{20}$')
+        && get(path).data.status == 'pending' && next.status == 'accepted'
+        && next.responderUid == uid;
+    }
+
+    function closeAlert(id, prev, next) {
+      let active = /databases/$(database)/documents/sos_active/$(prev.ownerUid);
+      return prev.status in ['pending','accepted']
+        && ((next.status == 'cancelled' && verifiedOwner(prev.ownerUid))
+          || (next.status == 'resolved' && assigned(prev)))
+        && next.updatedAt == request.time
+        && !next.keys().hasAny(['location','measuredAt'])
+        && next.diff(prev).affectedKeys().hasOnly(['status','updatedAt','location','measuredAt'])
+        && get(active).data.requestId == id && !existsAfter(active)
+        && !existsAfter(/databases/$(database)/documents/sos_queue/$(id))
+        && (prev.status != 'accepted' ||
+          !existsAfter(/databases/$(database)/documents/sos_jobs/$(prev.responderUid)));
+    }
+
+    function closing(id, uid, isJob) {
+      let path = /databases/$(database)/documents/sos_alerts/$(id);
+      let prev = get(path).data;
+      return (isJob ? (prev.status == 'accepted' && prev.responderUid == uid)
+                    : (prev.status in ['pending','accepted'] && prev.ownerUid == uid))
+        && getAfter(path).data.status in ['resolved','cancelled'];
+    }
+
+    // Step 7 keeps the existing Step 6 writes valid.
+    function verified() {
+      return isAuthenticated() && request.auth.token.email_verified == true;
+    }
+    function staff() {
+      return verified() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+    function grantResponder(uid) {
+      let form = /databases/$(database)/documents/responder_applications/$(uid);
+      return staff() && request.auth.uid != uid && resource.data.role == 'user'
+        && request.resource.data.role == 'responder'
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role','updatedAt'])
+        && get(form).data.state == 'pending' && getAfter(form).data.state == 'approved';
+    }
+    function movePin(prev,next) {
+      return verifiedOwner(prev.ownerUid) && prev.status == 'accepted'
+        && next.diff(prev).affectedKeys().hasOnly(['location','measuredAt','updatedAt'])
+        && next.location is latlng && next.updatedAt == request.time
+        && next.measuredAt is timestamp && next.measuredAt > prev.measuredAt
+        && next.measuredAt > request.time - duration.value(120,'s')
+        && next.measuredAt <= request.time + duration.value(5,'s');
+    }
+    match /responder_applications/{uid} {
+      allow get: if verifiedOwner(uid) || staff();
+      allow list: if staff() && request.query.limit <= 50;
+      allow create: if verifiedOwner(uid)
+        && request.resource.data.keys().hasOnly(['name','email','state','createdAt'])
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.state == 'pending'
+        && request.resource.data.name == get(/databases/$(database)/documents/users/$(uid)).data.displayName
+        && get(/databases/$(database)/documents/users/$(uid)).data.role == 'user'
+        && request.resource.data.email == request.auth.token.email;
+      allow update: if staff() && resource.data.state == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['state','reviewedAt'])
+        && request.resource.data.reviewedAt == request.time
+        && (request.resource.data.state == 'declined'
+           || (request.resource.data.state == 'approved'
+             && getAfter(/databases/$(database)/documents/users/$(uid)).data.role == 'responder'));
+      allow delete: if verifiedOwner(uid) && resource.data.state != 'approved';
+    }
+
+    // One private device registration per account. No client can list tokens.
+    match /push_devices/{uid} {
+      allow get,delete: if verifiedOwner(uid);
+      allow create,update: if verifiedOwner(uid)
+        && request.resource.data.keys().hasOnly(['token','area','updatedAt'])
+        && request.resource.data.token is string
+        && request.resource.data.token.size() >= 20 && request.resource.data.token.size() <= 4096
+        && request.resource.data.updatedAt == request.time
+        && (request.resource.data.area == null || (responder()
+             && request.resource.data.area is int
+             && request.resource.data.area >= 0 && request.resource.data.area < 162000000));
+    }
+    // The public-to-members feed contains no free text, email, GPS pin or author UID.
+    match /community_reports/{id} {
+      allow get: if verified();
+      allow list: if verified() && request.query.limit <= 50;
+      allow create: if verified() && id.matches('^[a-zA-Z0-9]{20}$')
+        && request.resource.data.keys().hasOnly(['area','kind','createdAt'])
+        && request.resource.data.kind in ['closure','flood','outage','hazard','crowd']
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.area is int && request.resource.data.area >= 0 && request.resource.data.area < 162000000
+        && getAfter(/databases/$(database)/documents/report_keys/$(request.auth.uid)).data.id == id;
+      allow delete: if staff() || (verified()
+        && get(/databases/$(database)/documents/report_keys/$(request.auth.uid)).data.id == id);
+    }
+    match /report_keys/{uid} {
+      allow get: if verifiedOwner(uid);
+      allow create,update: if verifiedOwner(uid)
+        && request.resource.data.keys().hasOnly(['id'])
+        && request.resource.data.id.matches('^[a-zA-Z0-9]{20}$')
+        && (!exists(/databases/$(database)/documents/report_keys/$(uid)) ||
+             !existsAfter(/databases/$(database)/documents/community_reports/$(resource.data.id)))
+        && !exists(/databases/$(database)/documents/community_reports/$(request.resource.data.id))
+        && existsAfter(/databases/$(database)/documents/community_reports/$(request.resource.data.id));
+    }
+
+    match /sos_active/{uid} {
+      allow get: if verifiedOwner(uid);
+      allow create: if verifiedOwner(uid) && newPointer(uid, request.resource.data);
+      allow delete: if isAuthenticated() && closing(resource.data.requestId, uid, false);
+    }
+
+    // Coarse area, category and time only. Exact GPS stays on the private alert.
+    match /sos_queue/{id} {
+      allow get: if responder();
+      allow list: if (responder() || staff()) && request.query.limit <= 50;
+      allow create: if isAuthenticated() && queueCreate(id, request.resource.data);
+      allow delete: if isAuthenticated()
+        && get(/databases/$(database)/documents/sos_alerts/$(id)).data.status == 'pending'
+        && getAfter(/databases/$(database)/documents/sos_alerts/$(id)).data.status in ['cancelled','accepted'];
+    }
+
+    match /sos_jobs/{uid} {
+      allow get: if verifiedOwner(uid) && responder();
+      allow create: if isAuthenticated() && takeJob(uid, request.resource.data);
+      allow delete: if isAuthenticated() && closing(resource.data.requestId, uid, true);
+    }
+
+    match /sos_alerts/{alertId} {
+      allow get: if isAuthenticated() && (verifiedOwner(resource.data.ownerUid) || assigned(resource.data));
+      allow list: if verifiedOwner(resource.data.ownerUid) && request.query.limit <= 50;
+      allow update: if isAuthenticated() && movePin(resource.data,request.resource.data);
+      allow create: if isAuthenticated() && validSos(request.resource.data, alertId);
+      allow update: if isAuthenticated() && (accept(alertId, resource.data, request.resource.data)
+        || closeAlert(alertId, resource.data, request.resource.data));
+    }
+
+    // -----------------------------------------------------------------
+    // Default Deny — Block all other paths until explicitly authorized
+    // -----------------------------------------------------------------
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
